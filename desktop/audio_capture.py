@@ -83,7 +83,7 @@ class AudioCaptureThread(QThread):
             vad_threshold = float(self.config.get("vad_threshold", 0.008))
             min_speech_duration = float(self.config.get("min_speech_duration", 0.20))
             silence_timeout = float(self.config.get("silence_duration", 0.18))
-            max_speech_duration = float(self.config.get("max_speech_duration", 1.0))
+            max_speech_duration = float(self.config.get("max_speech_duration", 0.85))
 
             while self.running:
                 try:

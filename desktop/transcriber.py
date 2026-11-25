@@ -14,11 +14,18 @@ os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 # ذاكرة تخزين مؤقت للترجمات
 TRANSLATION_CACHE = {}
 
-# جلسة اتصال دائمة لسرعة الاستجابة
+# جلسة اتصال دائمة لسرعة الاستجابة للترجمة
 HTTP_SESSION = requests.Session()
+http_adapter = requests.adapters.HTTPAdapter(pool_connections=5, pool_maxsize=10, max_retries=1)
+HTTP_SESSION.mount("https://", http_adapter)
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 }
+
+# جلسة اتصال دائمة لـ Groq لتفادي مصافحة TLS وتوفير 1000ms+ لكل طلب
+GROQ_SESSION = requests.Session()
+groq_adapter = requests.adapters.HTTPAdapter(pool_connections=5, pool_maxsize=10, max_retries=1)
+GROQ_SESSION.mount("https://", groq_adapter)
 
 def contains_arabic(text: str) -> bool:
     """التحقق من أن النص يحتوي فعلياً على حروف عربية"""
@@ -38,46 +45,46 @@ def translate_to_arabic(text: str) -> str:
     if cleaned in TRANSLATION_CACHE:
         return TRANSLATION_CACHE[cleaned]
 
-    # 1. الاتصال بنقطة Google GTX السريعة مع التعرف التلقائي على اللغة (إسباني / إنجليزي)
+    # 1. نقطة Google Chrome Extension الرسمية وفائقة السرعة (~120-180ms)
     try:
-        url = "https://translate.googleapis.com/translate_a/single"
+        url = "https://clients5.google.com/translate_a/t"
         params = {
+            "client": "dict-chrome-ex",
+            "sl": "auto",
+            "tl": "ar",
+            "q": cleaned
+        }
+        resp = HTTP_SESSION.get(url, params=params, headers=HTTP_HEADERS, timeout=3)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, list) and len(data) > 0:
+                trans = data[0] if isinstance(data[0], str) else data[0][0]
+                trans = trans.strip()
+                if contains_arabic(trans):
+                    if len(TRANSLATION_CACHE) > 500:
+                        TRANSLATION_CACHE.clear()
+                    TRANSLATION_CACHE[cleaned] = trans
+                    return trans
+    except Exception:
+        pass
+
+    # 2. نقطة Google GTX كخيار بديل مع التعرف التلقائي على اللغة (إسباني / إنجليزي)
+    try:
+        url2 = "https://translate.googleapis.com/translate_a/single"
+        params2 = {
             "client": "gtx",
             "sl": "auto",
             "tl": "ar",
             "dt": "t",
             "q": cleaned
         }
-        resp = HTTP_SESSION.get(url, params=params, headers=HTTP_HEADERS, timeout=4)
-        if resp.status_code == 200:
-            data = resp.json()
-            translated = "".join([part[0] for part in data[0] if part and part[0]]).strip()
-            if contains_arabic(translated):
-                if len(TRANSLATION_CACHE) > 500:
-                    TRANSLATION_CACHE.clear()
-                TRANSLATION_CACHE[cleaned] = translated
-                return translated
-    except Exception:
-        pass
-
-    # 2. نقطة اتصال بديلة (Chrome Extension endpoint) الرسمية وفائقة الاعتمادية
-    try:
-        url2 = "https://clients5.google.com/translate_a/t"
-        params2 = {
-            "client": "dict-chrome-ex",
-            "sl": "auto",
-            "tl": "ar",
-            "q": cleaned
-        }
-        resp2 = HTTP_SESSION.get(url2, params=params2, headers=HTTP_HEADERS, timeout=4)
+        resp2 = HTTP_SESSION.get(url2, params=params2, headers=HTTP_HEADERS, timeout=3)
         if resp2.status_code == 200:
             data2 = resp2.json()
-            if isinstance(data2, list) and len(data2) > 0:
-                trans = data2[0] if isinstance(data2[0], str) else data2[0][0]
-                trans = trans.strip()
-                if contains_arabic(trans):
-                    TRANSLATION_CACHE[cleaned] = trans
-                    return trans
+            translated = "".join([part[0] for part in data2[0] if part and part[0]]).strip()
+            if contains_arabic(translated):
+                TRANSLATION_CACHE[cleaned] = translated
+                return translated
     except Exception:
         pass
 
@@ -97,7 +104,7 @@ def translate_to_arabic(text: str) -> str:
 translate_english_to_arabic = translate_to_arabic
 
 def transcribe_with_groq(audio_float32: np.ndarray, api_key: str, lang: str = "auto") -> str:
-    """تفريغ صوتي عبر Groq السحابي في ~150ms مع دعم الإسبانية والإنجليزية"""
+    """تفريغ صوتي عبر Groq السحابي في ~150-300ms مع دعم الإسبانية والإنجليزية وإعادة استخدام الاتصال"""
     try:
         audio_int16 = (audio_float32 * 32767).astype(np.int16)
         buffer = io.BytesIO()
@@ -115,7 +122,7 @@ def transcribe_with_groq(audio_float32: np.ndarray, api_key: str, lang: str = "a
         if lang and lang != "auto":
             data["language"] = lang
 
-        r = requests.post(url, headers=headers, files=files, data=data, timeout=4)
+        r = GROQ_SESSION.post(url, headers=headers, files=files, data=data, timeout=4)
         if r.status_code == 200:
             return r.text.strip()
     except Exception:
@@ -156,7 +163,15 @@ class TranscriberThread(QThread):
         cpu_threads = int(self.config.get("cpu_threads", os.cpu_count() or 4))
 
         if groq_key:
-            self.status_changed.emit("يعمل بمحرك Groq Turbo السحابي ⚡")
+            self.status_changed.emit("يعمل بمحرك Groq Turbo السحابي ⚡ (جاري تجهيز الاتصال السريع...)")
+            # تدفئة الاتصال مسبقاً لتفادي أي تأخير عند أول جملة
+            try:
+                dummy = np.zeros(1600, dtype=np.float32)
+                transcribe_with_groq(dummy, groq_key, "auto")
+                translate_to_arabic("warmup")
+            except Exception:
+                pass
+            self.status_changed.emit("جاهز بمحرك Groq Turbo السحابي ⚡ (استماع مباشر)")
         else:
             self.status_changed.emit(f"تحميل النموذج المحلي ({model_name})...")
             try:

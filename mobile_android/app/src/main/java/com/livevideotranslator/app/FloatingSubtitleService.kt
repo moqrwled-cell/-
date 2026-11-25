@@ -94,6 +94,17 @@ class FloatingSubtitleService : Service() {
             startMicrophoneCapture()
         }
 
+        // تدفئة مسبقة للاتصال بشبكة الترجمة ومحرك Groq لتقليل التأخير عند بدء الفيديو
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                ArabicTranslator.translate("warmup")
+                val key = AppConfig.getGroqKey(this@FloatingSubtitleService)
+                if (key.isNotEmpty()) {
+                    GroqTranscriber.transcribe(ByteArray(1600), key, "auto")
+                }
+            } catch (e: Exception) {}
+        }
+
         return START_STICKY
     }
 
@@ -325,8 +336,8 @@ class FloatingSubtitleService : Service() {
                         speechDurationMs += 50
                         silenceCount = 0
 
-                        // إرسال فائق السرعة كل 750 مللي ثانية مع الاحتفاظ بتداخل 150 مللي ثانية لعدم قطع الكلمات
-                        if (speechDurationMs >= 750) {
+                        // إرسال فائق السرعة كل 650 مللي ثانية مع الاحتفاظ بتداخل 150 مللي ثانية لعدم قطع الكلمات
+                        if (speechDurationMs >= 650) {
                             val audioBytes = speechStream.toByteArray()
                             processSpeechChunk(audioBytes, groqKey, lang)
                             
