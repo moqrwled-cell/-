@@ -96,6 +96,23 @@ class ControlPanel(QMainWindow):
         groq_row.addWidget(self.txt_groq)
         engine_layout.addLayout(groq_row)
 
+        # اختيار لغة الصوت الأصلية
+        lang_row = QHBoxLayout()
+        lang_lbl = QLabel("لغة الفيديو الأصلية:")
+        lang_lbl.setStyleSheet("font-size: 11px;")
+        self.combo_lang = QComboBox()
+        self.combo_lang.addItem("🌐 تلقائي (إنجليزي + إسباني معاً بذكاء)", "auto")
+        self.combo_lang.addItem("🇺🇸 إنجليزي فقط (English)", "en")
+        self.combo_lang.addItem("🇪🇸 إسباني فقط (Español)", "es")
+        cur_lang = self.config.get("source_lang", "auto")
+        idx_lang = self.combo_lang.findData(cur_lang)
+        if idx_lang >= 0:
+            self.combo_lang.setCurrentIndex(idx_lang)
+        self.combo_lang.currentIndexChanged.connect(self.on_lang_changed)
+        lang_row.addWidget(lang_lbl)
+        lang_row.addWidget(self.combo_lang)
+        engine_layout.addLayout(lang_row)
+
         main_layout.addWidget(engine_group)
 
         # 3. تخصيص مظهر شريط الترجمة
@@ -301,6 +318,10 @@ class ControlPanel(QMainWindow):
 
     def on_groq_key_changed(self, text):
         self.config["groq_api_key"] = text.strip()
+        self.settings_changed.emit()
+
+    def on_lang_changed(self):
+        self.config["source_lang"] = self.combo_lang.currentData()
         self.settings_changed.emit()
 
     def on_display_mode_changed(self):

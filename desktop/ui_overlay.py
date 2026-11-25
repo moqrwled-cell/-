@@ -116,6 +116,22 @@ class SubtitleOverlay(QWidget):
         if final_ar:
             self.ar_label.setText(final_ar)
 
+            # ضبط تلقائي لحجم الشريط ليكون على قد الكلام تماماً ولا يحجب الفيديو
+            try:
+                fm_ar = self.ar_label.fontMetrics()
+                ar_w = fm_ar.horizontalAdvance(final_ar)
+                en_w = self.en_label.fontMetrics().horizontalAdvance(final_en) if final_en else 0
+                needed_w = max(ar_w, en_w) + 70
+                target_w = max(340, min(needed_w, 980))
+
+                current_geom = self.geometry()
+                if abs(current_geom.width() - target_w) > 40:
+                    diff_w = target_w - current_geom.width()
+                    new_x = max(10, current_geom.x() - diff_w // 2)
+                    self.setGeometry(new_x, current_geom.y(), target_w, current_geom.height())
+            except Exception:
+                pass
+
         if self.config.get("display_mode") == "bilingual" and final_en:
             self.en_label.setText(final_en)
             self.en_label.show()
@@ -127,6 +143,15 @@ class SubtitleOverlay(QWidget):
     def clear_subtitles(self):
         self.ar_label.setText("")
         self.en_label.setText("")
+
+    def mouseDoubleClickEvent(self, event):
+        # نقر مزدوج لتغيير حجم الخط سريعاً (عقد الكلام ورؤية أوضح)
+        if not self.is_locked:
+            curr_size = int(self.config.get("font_size", 22))
+            next_size = 18 if curr_size >= 28 else (24 if curr_size <= 18 else 28)
+            self.config["font_size"] = next_size
+            self.update_styles()
+            event.accept()
 
     def set_click_through(self, locked: bool):
         self.is_locked = locked

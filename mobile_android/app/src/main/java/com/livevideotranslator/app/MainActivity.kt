@@ -13,6 +13,8 @@ import android.provider.Settings
 import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,6 +29,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStop: Button
     private lateinit var tvStatus: TextView
     private lateinit var cbBilingual: CheckBox
+    private lateinit var rgLanguage: RadioGroup
+    private lateinit var rbLangAuto: RadioButton
+    private lateinit var rbLangEn: RadioButton
+    private lateinit var rbLangEs: RadioButton
 
     private val mediaProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -61,6 +67,24 @@ class MainActivity : AppCompatActivity() {
         btnStop = findViewById(R.id.btnStop)
         tvStatus = findViewById(R.id.tvStatus)
         cbBilingual = findViewById(R.id.cbBilingual)
+        rgLanguage = findViewById(R.id.rgLanguage)
+        rbLangAuto = findViewById(R.id.rbLangAuto)
+        rbLangEn = findViewById(R.id.rbLangEn)
+        rbLangEs = findViewById(R.id.rbLangEs)
+
+        when (AppConfig.getSourceLang(this)) {
+            "en" -> rbLangEn.isChecked = true
+            "es" -> rbLangEs.isChecked = true
+            else -> rbLangAuto.isChecked = true
+        }
+
+        rgLanguage.setOnCheckedChangeListener { _, checkedId ->
+            when (checkedId) {
+                R.id.rbLangEn -> AppConfig.setSourceLang(this, "en")
+                R.id.rbLangEs -> AppConfig.setSourceLang(this, "es")
+                else -> AppConfig.setSourceLang(this, "auto")
+            }
+        }
 
         cbBilingual.isChecked = AppConfig.isBilingual(this)
         cbBilingual.setOnCheckedChangeListener { _, isChecked ->

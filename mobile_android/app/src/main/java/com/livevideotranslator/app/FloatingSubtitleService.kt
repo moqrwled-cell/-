@@ -297,6 +297,7 @@ class FloatingSubtitleService : Service() {
             var speechDurationMs = 0
 
             val groqKey = AppConfig.getGroqKey(this@FloatingSubtitleService)
+            val lang = AppConfig.getSourceLang(this@FloatingSubtitleService)
             val threshold = if (isInternal) 0.002 else 0.012
 
             while (isActive && recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
@@ -324,22 +325,26 @@ class FloatingSubtitleService : Service() {
                         speechDurationMs += 50
                         silenceCount = 0
 
-                        // إرسال سريع كل 1.2 ثانية لتكون الترجمة سريعة جداً
-                        if (speechDurationMs >= 1200) {
+                        // إرسال فائق السرعة كل 750 مللي ثانية مع الاحتفاظ بتداخل 150 مللي ثانية لعدم قطع الكلمات
+                        if (speechDurationMs >= 750) {
                             val audioBytes = speechStream.toByteArray()
-                            processSpeechChunk(audioBytes, groqKey)
+                            processSpeechChunk(audioBytes, groqKey, lang)
+                            
+                            val overlapSize = minOf(4800, audioBytes.size)
+                            val overlap = audioBytes.copyOfRange(audioBytes.size - overlapSize, audioBytes.size)
                             speechStream.reset()
-                            speechDurationMs = 0
+                            speechStream.write(overlap)
+                            speechDurationMs = 150
                         }
                     } else if (isSpeaking) {
                         speechStream.write(byteChunk)
                         silenceCount++
                         speechDurationMs += 50
 
-                        if (silenceCount >= 3) { // صمت 150ms ينهي الجملة فوراً
-                            if (speechDurationMs >= 300) {
+                        if (silenceCount >= 3) { // صمت 150ms ينهي المقطع الصوتي فوراً
+                            if (speechDurationMs >= 250) {
                                 val audioBytes = speechStream.toByteArray()
-                                processSpeechChunk(audioBytes, groqKey)
+                                processSpeechChunk(audioBytes, groqKey, lang)
                             }
                             isSpeaking = false
                             speechStream.reset()
@@ -352,27 +357,32 @@ class FloatingSubtitleService : Service() {
         }
     }
 
-    private fun processSpeechChunk(pcmData: ByteArray, apiKey: String) {
-        if (pcmData.size < 3200) return
+    private fun processSpeechChunk(pcmData: ByteArray, apiKey: String, lang: String = "auto") {
+        if (pcmData.size < 2800) return
 
         serviceScope.launch {
-            val enText = GroqTranscriber.transcribe(pcmData, apiKey)
+            val sourceText = GroqTranscriber.transcribe(pcmData, apiKey, lang)
 
-            if (enText.length >= 2) {
-                val low = enText.lowercase().trim('.', ' ', '!', '?')
-                if (low in listOf("thank you", "thanks for watching", "bye", "you")) return@launch
+            if (sourceText.length >= 2) {
+                val low = sourceText.lowercase().trim('.', ' ', '!', '?')
+                // فلترة الكلمات الشائعة التي تظهر في الصمت (الهلوسة الصوتية بالإنجليزية والإسبانية)
+                val hallucinations = setOf(
+                    "thank you", "thanks for watching", "bye", "you",
+                    "gracias", "gracias por ver", "suscríbete", "adios", "hola"
+                )
+                if (low in hallucinations && pcmData.size < 16000) return@launch
 
-                val arText = ArabicTranslator.translate(enText)
+                val arText = ArabicTranslator.translate(sourceText)
 
                 mainHandler.post {
+                    // النص الأصفر يجب أن يكون دائماً ترجمة عربية فقط
                     if (arText.isNotEmpty() && ArabicTranslator.containsArabic(arText)) {
                         tvArabic?.text = arText
-                    } else if (enText.isNotEmpty()) {
-                        tvArabic?.text = enText
                     }
 
-                    if (AppConfig.isBilingual(this@FloatingSubtitleService) && enText.isNotEmpty()) {
-                        tvEnglish?.text = enText
+                    // النص الأصلي (إنجليزي أو إسباني) يظهر فقط في السطر الأبيض إذا تم تفعيل الوضع المزدوج
+                    if (AppConfig.isBilingual(this@FloatingSubtitleService) && sourceText.isNotEmpty()) {
+                        tvEnglish?.text = sourceText
                         tvEnglish?.visibility = View.VISIBLE
                     } else {
                         tvEnglish?.visibility = View.GONE

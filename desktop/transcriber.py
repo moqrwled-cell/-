@@ -26,10 +26,10 @@ def contains_arabic(text: str) -> bool:
         return False
     return any('\u0600' <= c <= '\u06FF' for c in text)
 
-def translate_english_to_arabic(text: str) -> str:
+def translate_to_arabic(text: str) -> str:
     """
-    ترجمة نص إنجليزي إلى عربي بدقة وسرعة فائقة (~40ms)
-    مع التحقق الصارم من أن النتيجة عربية وليست إنجليزية
+    ترجمة نص (إنجليزي أو إسباني أو غيره) إلى عربي بدقة وسرعة فائقة (~30-50ms)
+    مع التحقق الصارم من أن النتيجة عربية وليست لاتينية
     """
     cleaned = text.strip()
     if not cleaned:
@@ -38,12 +38,12 @@ def translate_english_to_arabic(text: str) -> str:
     if cleaned in TRANSLATION_CACHE:
         return TRANSLATION_CACHE[cleaned]
 
-    # 1. الاتصال بنقطة Google GTX السريعة
+    # 1. الاتصال بنقطة Google GTX السريعة مع التعرف التلقائي على اللغة (إسباني / إنجليزي)
     try:
         url = "https://translate.googleapis.com/translate_a/single"
         params = {
             "client": "gtx",
-            "sl": "en",
+            "sl": "auto",
             "tl": "ar",
             "dt": "t",
             "q": cleaned
@@ -65,7 +65,7 @@ def translate_english_to_arabic(text: str) -> str:
         url2 = "https://clients5.google.com/translate_a/t"
         params2 = {
             "client": "dict-chrome-ex",
-            "sl": "en",
+            "sl": "auto",
             "tl": "ar",
             "q": cleaned
         }
@@ -84,7 +84,7 @@ def translate_english_to_arabic(text: str) -> str:
     # 3. محرك بديل عبر Deep Translator
     try:
         from deep_translator import GoogleTranslator
-        trans3 = GoogleTranslator(source='en', target='ar').translate(cleaned)
+        trans3 = GoogleTranslator(source='auto', target='ar').translate(cleaned)
         if contains_arabic(trans3):
             TRANSLATION_CACHE[cleaned] = trans3
             return trans3
@@ -93,8 +93,11 @@ def translate_english_to_arabic(text: str) -> str:
 
     return ""
 
-def transcribe_with_groq(audio_float32: np.ndarray, api_key: str) -> str:
-    """تفريغ صوتي عبر Groq السحابي في ~150ms"""
+# للتوافقية
+translate_english_to_arabic = translate_to_arabic
+
+def transcribe_with_groq(audio_float32: np.ndarray, api_key: str, lang: str = "auto") -> str:
+    """تفريغ صوتي عبر Groq السحابي في ~150ms مع دعم الإسبانية والإنجليزية"""
     try:
         audio_int16 = (audio_float32 * 32767).astype(np.int16)
         buffer = io.BytesIO()
@@ -106,10 +109,12 @@ def transcribe_with_groq(audio_float32: np.ndarray, api_key: str) -> str:
         files = {"file": ("audio.wav", buffer.read(), "audio/wav")}
         data = {
             "model": "whisper-large-v3-turbo",
-            "language": "en",
             "temperature": "0.0",
             "response_format": "text"
         }
+        if lang and lang != "auto":
+            data["language"] = lang
+
         r = requests.post(url, headers=headers, files=files, data=data, timeout=4)
         if r.status_code == 200:
             return r.text.strip()
@@ -179,15 +184,17 @@ class TranscriberThread(QThread):
                 continue
 
             t0 = time.time()
-            en_text = ""
+            source_text = ""
+            source_lang = self.config.get("source_lang", "auto")
 
             if groq_key:
-                en_text = transcribe_with_groq(audio_data, groq_key)
+                source_text = transcribe_with_groq(audio_data, groq_key, source_lang)
             elif self.model is not None:
                 try:
+                    whisper_lang = None if source_lang == "auto" else source_lang
                     segments, _ = self.model.transcribe(
                         audio_data,
-                        language="en",
+                        language=whisper_lang,
                         beam_size=1,
                         best_of=1,
                         temperature=0.0,
@@ -195,22 +202,26 @@ class TranscriberThread(QThread):
                         without_timestamps=True,
                         vad_filter=False
                     )
-                    en_text = " ".join([s.text for s in segments]).strip()
+                    source_text = " ".join([s.text for s in segments]).strip()
                 except Exception:
                     continue
 
-            if en_text and len(en_text) >= 2:
-                low = en_text.lower().strip(" .!?,")
-                if low in ["thank you", "thanks for watching", "subtitles by", "you", "bye"]:
+            if source_text and len(source_text) >= 2:
+                low = source_text.lower().strip(" .!?,")
+                hallucinations = {
+                    "thank you", "thanks for watching", "subtitles by", "you", "bye",
+                    "gracias", "gracias por ver", "suscríbete", "adios", "hola"
+                }
+                if low in hallucinations and len(audio_data) < 24000:
                     continue
 
-                # ترجمة أكيدة إلى العربية
-                ar_text = translate_english_to_arabic(en_text)
+                # ترجمة أكيدة إلى العربية (سواء كان المصدر إنجليزياً أو إسبانياً)
+                ar_text = translate_to_arabic(source_text)
                 elapsed = time.time() - t0
 
-                # إذا لم تتوفر ترجمة عربية صالحة، لا نعرض النص الإنجليزي في مكان العربي
-                if ar_text:
+                # إذا توفرت ترجمة عربية صالحة، يتم إرسالها إلى الشريط
+                if ar_text and contains_arabic(ar_text):
                     self.status_changed.emit(f"⚡ تمت الترجمة في {elapsed:.2f} ثانية")
-                    self.subtitle_ready.emit(en_text, ar_text)
+                    self.subtitle_ready.emit(source_text, ar_text)
 
         self.status_changed.emit("تم إيقاف المعالجة")

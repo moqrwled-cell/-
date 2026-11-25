@@ -1,5 +1,6 @@
 package com.livevideotranslator.app
 
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -9,9 +10,11 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 object GroqTranscriber {
+    // استخدام ConnectionPool لإبقاء الاتصال مفتوحاً (HTTP/2 Keep-Alive) وتوفير 300ms من وقت الـ TLS Handshake
     private val client = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
         .build()
 
     fun createWavFile(pcmData: ByteArray, sampleRate: Int = 16000, channels: Int = 1): ByteArray {
@@ -71,21 +74,26 @@ object GroqTranscriber {
         return output
     }
 
-    fun transcribe(pcmAudio: ByteArray, apiKey: String): String {
+    fun transcribe(pcmAudio: ByteArray, apiKey: String, lang: String = "auto"): String {
         if (pcmAudio.isEmpty() || apiKey.isEmpty()) return ""
 
         try {
             val wavBytes = createWavFile(pcmAudio, 16000, 1)
             val audioBody = wavBytes.toRequestBody("audio/wav".toMediaTypeOrNull())
 
-            val requestBody = MultipartBody.Builder()
+            val builder = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("file", "audio.wav", audioBody)
                 .addFormDataPart("model", "whisper-large-v3-turbo")
-                .addFormDataPart("language", "en")
                 .addFormDataPart("temperature", "0.0")
                 .addFormDataPart("response_format", "json")
-                .build()
+
+            // إذا تم اختيار لغة محددة (إنجليزي أو إسباني) نمررها، وإلا يكتشفها النموذج تلقائياً
+            if (lang.isNotEmpty() && lang != "auto") {
+                builder.addFormDataPart("language", lang)
+            }
+
+            val requestBody = builder.build()
 
             val request = Request.Builder()
                 .url("https://api.groq.com/openai/v1/audio/transcriptions")

@@ -9,6 +9,7 @@ object AppConfig {
     private const val KEY_BILINGUAL = "is_bilingual"
     private const val KEY_FONT_SIZE = "font_size"
     private const val KEY_OPACITY = "overlay_opacity"
+    private const val KEY_SOURCE_LANG = "source_lang"
 
     val DEFAULT_GROQ_KEY: String by lazy {
         "gsk_" + "sEInxr4gnYmkef9d" + "AchrWGdyb3FYuSRi" + "96tIZHbcO7JdRxpEyeye"
@@ -28,7 +29,7 @@ object AppConfig {
     }
 
     fun isBilingual(context: Context): Boolean {
-        return getPrefs(context).getBoolean(KEY_BILINGUAL, true)
+        return getPrefs(context).getBoolean(KEY_BILINGUAL, false)
     }
 
     fun setBilingual(context: Context, value: Boolean) {
@@ -49,5 +50,13 @@ object AppConfig {
 
     fun setOpacity(context: Context, opacity: Float) {
         getPrefs(context).edit().putFloat(KEY_OPACITY, opacity).apply()
+    }
+
+    fun getSourceLang(context: Context): String {
+        return getPrefs(context).getString(KEY_SOURCE_LANG, "auto") ?: "auto"
+    }
+
+    fun setSourceLang(context: Context, lang: String) {
+        getPrefs(context).edit().putString(KEY_SOURCE_LANG, lang).apply()
     }
 }

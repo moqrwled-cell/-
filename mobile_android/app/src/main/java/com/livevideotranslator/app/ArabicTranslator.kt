@@ -1,5 +1,6 @@
 package com.livevideotranslator.app
 
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -7,14 +8,16 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 object ArabicTranslator {
+    // شبكة اتصالات سريعة مع Keep-Alive لتسريع الترجمة لأقصى حد (<40ms)
     private val client = OkHttpClient.Builder()
-        .connectTimeout(2500, TimeUnit.MILLISECONDS)
-        .readTimeout(2500, TimeUnit.MILLISECONDS)
+        .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+        .connectTimeout(2000, TimeUnit.MILLISECONDS)
+        .readTimeout(2000, TimeUnit.MILLISECONDS)
         .build()
 
     private val cache = object : LinkedHashMap<String, String>(100, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
-            return size > 400
+            return size > 500
         }
     }
 
@@ -33,10 +36,10 @@ object ArabicTranslator {
             cache[cleaned]?.let { return it }
         }
 
-        // 1. Google Chrome Extension Endpoint السريعة جداً (~40ms)
+        // 1. Google Chrome Extension Endpoint السريعة جداً مع sl=auto لدعم الإنجليزي والإسباني تلقائياً
         try {
             val encoded = URLEncoder.encode(cleaned, "UTF-8")
-            val url = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=ar&q=$encoded"
+            val url = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=ar&q=$encoded"
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
@@ -47,7 +50,12 @@ object ArabicTranslator {
                     val body = response.body?.string() ?: return ""
                     val jsonArray = JSONArray(body)
                     if (jsonArray.length() > 0) {
-                        val trans = jsonArray.optString(0, "").trim()
+                        val first = jsonArray.get(0)
+                        val trans = if (first is JSONArray) {
+                            first.optString(0, "").trim()
+                        } else {
+                            first.toString().trim()
+                        }
                         if (containsArabic(trans)) {
                             synchronized(cache) { cache[cleaned] = trans }
                             return trans
@@ -57,10 +65,10 @@ object ArabicTranslator {
             }
         } catch (e: Exception) {}
 
-        // 2. Google GTX Endpoint كخيار بديل
+        // 2. Google GTX Endpoint كخيار بديل مع sl=auto
         try {
             val encoded = URLEncoder.encode(cleaned, "UTF-8")
-            val url2 = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ar&dt=t&q=$encoded"
+            val url2 = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ar&dt=t&q=$encoded"
             val request2 = Request.Builder()
                 .url(url2)
                 .header("User-Agent", "Mozilla/5.0")
