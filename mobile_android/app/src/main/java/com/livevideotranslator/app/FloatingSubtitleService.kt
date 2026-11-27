@@ -34,12 +34,20 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
+import java.util.ArrayDeque
 import kotlin.math.sqrt
 
 class FloatingSubtitleService : Service() {
+
+    private data class AudioJob(
+        val pcmData: ByteArray,
+        val isFinal: Boolean,
+        val utteranceId: Long
+    )
 
     private var windowManager: WindowManager? = null
     private var overlayView: View? = null
@@ -52,6 +60,11 @@ class FloatingSubtitleService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var audioRecord: AudioRecord? = null
     private var audioRecordJob: Job? = null
+    private var processingJob: Job? = null
+
+    private val jobQueue = ArrayDeque<AudioJob>()
+    private val queueLock = Any()
+    private val queueSignal = Channel<Unit>(Channel.CONFLATED)
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(Dispatchers.IO)
@@ -73,13 +86,11 @@ class FloatingSubtitleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForegroundNotification()
+        startForegroundNotification(hasMediaProjection = false)
         setupOverlayView()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundNotification()
-
         val resultCode = intent?.getIntExtra("EXTRA_RESULT_CODE", 0) ?: 0
         val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent?.getParcelableExtra("EXTRA_RESULT_DATA", Intent::class.java)
@@ -88,7 +99,12 @@ class FloatingSubtitleService : Service() {
             intent?.getParcelableExtra("EXTRA_RESULT_DATA")
         }
 
-        if (resultCode != 0 && resultData != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val hasProjection = resultCode != 0 && resultData != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        startForegroundNotification(hasMediaProjection = hasProjection)
+
+        startProcessingWorker()
+
+        if (hasProjection && resultData != null) {
             startInternalAudioCapture(resultCode, resultData)
         } else {
             startMicrophoneCapture()
@@ -100,7 +116,7 @@ class FloatingSubtitleService : Service() {
                 ArabicTranslator.translate("warmup")
                 val key = AppConfig.getGroqKey(this@FloatingSubtitleService)
                 if (key.isNotEmpty()) {
-                    GroqTranscriber.transcribe(ByteArray(1600), key, "auto")
+                    GroqTranscriber.warmUp(key)
                 }
             } catch (e: Exception) {}
         }
@@ -108,7 +124,7 @@ class FloatingSubtitleService : Service() {
         return START_STICKY
     }
 
-    private fun startForegroundNotification() {
+    private fun startForegroundNotification(hasMediaProjection: Boolean) {
         val channelId = "floating_subtitle_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -128,8 +144,10 @@ class FloatingSubtitleService : Service() {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasMediaProjection) {
             startForeground(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            startForeground(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         } else {
             startForeground(1001, notification)
         }
@@ -233,9 +251,22 @@ class FloatingSubtitleService : Service() {
         })
     }
 
+    private fun releaseAudioRecorder() {
+        audioRecordJob?.cancel()
+        try {
+            audioRecord?.stop()
+            audioRecord?.release()
+        } catch (_: Exception) {}
+        audioRecord = null
+    }
+
     @RequiresApi(Build.VERSION_CODES.Q)
     private fun startInternalAudioCapture(resultCode: Int, resultData: Intent) {
         try {
+            releaseAudioRecorder()
+            try { mediaProjection?.stop() } catch (_: Exception) {}
+            mediaProjection = null
+
             val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjection = projectionManager.getMediaProjection(resultCode, resultData)
 
@@ -265,7 +296,7 @@ class FloatingSubtitleService : Service() {
                         .setChannelMask(channelConfig)
                         .build()
                 )
-                .setBufferSizeInBytes(maxOf(minBuf, 3200))
+                .setBufferSizeInBytes(maxOf(minBuf * 2, 16000))
                 .build()
 
             audioRecord?.startRecording()
@@ -278,6 +309,7 @@ class FloatingSubtitleService : Service() {
 
     private fun startMicrophoneCapture() {
         try {
+            releaseAudioRecorder()
             val sampleRate = 16000
             val channelConfig = AudioFormat.CHANNEL_IN_MONO
             val audioFormat = AudioFormat.ENCODING_PCM_16BIT
@@ -288,7 +320,7 @@ class FloatingSubtitleService : Service() {
                 sampleRate,
                 channelConfig,
                 audioFormat,
-                maxOf(minBuf, 3200)
+                maxOf(minBuf * 2, 16000)
             )
             audioRecord?.startRecording()
             startAudioProcessingLoop(isInternal = false)
@@ -297,26 +329,118 @@ class FloatingSubtitleService : Service() {
         }
     }
 
+    private fun enqueueAudioJob(pcmData: ByteArray, isFinal: Boolean, utteranceId: Long) {
+        synchronized(queueLock) {
+            val it = jobQueue.iterator()
+            while (it.hasNext()) {
+                val item = it.next()
+                if (isFinal) {
+                    // استبدال التحديثات المؤقتة لنفس الجملة بالنسخة النهائية الكاملة
+                    if (!item.isFinal && item.utteranceId == utteranceId) {
+                        it.remove()
+                    }
+                } else {
+                    // الإبقاء على أحدث تحديث مؤقت فقط لمنع تراكم أي تأخير
+                    if (!item.isFinal) {
+                        it.remove()
+                    }
+                }
+            }
+            while (jobQueue.size >= 5) {
+                jobQueue.removeFirst()
+            }
+            jobQueue.addLast(AudioJob(pcmData, isFinal, utteranceId))
+        }
+        queueSignal.trySend(Unit)
+    }
+
+    private fun startProcessingWorker() {
+        processingJob?.cancel()
+        processingJob = serviceScope.launch {
+            var lastCommittedPrompt = ""
+            var lastDisplayedSource = ""
+
+            for (signal in queueSignal) {
+                while (isActive) {
+                    val job = synchronized(queueLock) {
+                        if (jobQueue.isEmpty()) null else jobQueue.removeFirst()
+                    } ?: break
+
+                    val groqKey = AppConfig.getGroqKey(this@FloatingSubtitleService)
+                    val lang = AppConfig.getSourceLang(this@FloatingSubtitleService)
+
+                    val sourceText = GroqTranscriber.transcribe(
+                        pcmAudio = job.pcmData,
+                        apiKey = groqKey,
+                        lang = lang,
+                        prompt = lastCommittedPrompt
+                    )
+
+                    if (sourceText.length >= 2) {
+                        if (!sourceText.equals(lastDisplayedSource, ignoreCase = true)) {
+                            val arText = ArabicTranslator.translate(sourceText)
+                            if (arText.isNotEmpty() && ArabicTranslator.containsArabic(arText)) {
+                                lastDisplayedSource = sourceText
+                                mainHandler.post {
+                                    // النص الأصفر يجب أن يكون دائماً ترجمة عربية فقط
+                                    tvArabic?.text = arText
+
+                                    // النص الأصلي يظهر فقط إذا تم تفعيل الوضع المزدوج
+                                    if (AppConfig.isBilingual(this@FloatingSubtitleService)) {
+                                        tvEnglish?.text = sourceText
+                                        tvEnglish?.visibility = View.VISIBLE
+                                    } else {
+                                        tvEnglish?.visibility = View.GONE
+                                    }
+
+                                    mainHandler.removeCallbacks(autoShrinkRunnable)
+                                    mainHandler.postDelayed(autoShrinkRunnable, 6000)
+                                }
+                            }
+                        }
+
+                        if (job.isFinal) {
+                            lastCommittedPrompt = if (lastCommittedPrompt.isEmpty()) {
+                                sourceText
+                            } else {
+                                "$lastCommittedPrompt $sourceText"
+                            }.takeLast(160).trim()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun startAudioProcessingLoop(isInternal: Boolean) {
         audioRecordJob?.cancel()
         audioRecordJob = serviceScope.launch {
             val recorder = audioRecord ?: return@launch
-            val buffer = ShortArray(800) // 50ms
-            val speechStream = ByteArrayOutputStream()
-            var isSpeaking = false
-            var silenceCount = 0
-            var speechDurationMs = 0
+            val buffer = ShortArray(800) // 50ms لكل إطار صوتي عند 16kHz
+            val preSpeechBuffer = ArrayDeque<ByteArray>()
+            val utteranceStream = ByteArrayOutputStream()
 
-            val groqKey = AppConfig.getGroqKey(this@FloatingSubtitleService)
-            val lang = AppConfig.getSourceLang(this@FloatingSubtitleService)
-            val threshold = if (isInternal) 0.002 else 0.012
+            var isSpeaking = false
+            var silenceFrames = 0
+            var activeVoiceFrames = 0
+            var utteranceMs = 0
+            var lastInterimMs = 0
+            var utteranceId = 0L
+
+            // عتبة ضوضاء تكيفية تلتقط الصوت حتى لو كان منخفضاً جداً وتتجاهل الهمهمة الثابتة
+            val minFloor = if (isInternal) 0.00010 else 0.0025
+            val maxFloor = if (isInternal) 0.015 else 0.04
+            var noiseFloor = if (isInternal) 0.00015 else 0.004
+            var minRmsInWindow = 1.0
+            var windowFrameCount = 0
 
             while (isActive && recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     var sum = 0.0
                     for (i in 0 until read) {
-                        sum += buffer[i] * buffer[i]
+                        val v = buffer[i].toDouble()
+                        sum += v * v
                     }
                     val rms = sqrt(sum / read) / 32768.0
 
@@ -326,82 +450,92 @@ class FloatingSubtitleService : Service() {
                         byteChunk[i * 2 + 1] = ((buffer[i].toInt() shr 8) and 0xff).toByte()
                     }
 
-                    if (rms > threshold) {
-                        if (!isSpeaking) {
+                    // تحديث خط الأساس للضوضاء تلقائياً كل ~2 ثانية من أدنى مستوى طاقة
+                    if (rms < minRmsInWindow) minRmsInWindow = rms
+                    windowFrameCount++
+                    if (windowFrameCount >= 40) {
+                        noiseFloor = (0.7 * noiseFloor + 0.3 * minRmsInWindow).coerceIn(minFloor, maxFloor)
+                        minRmsInWindow = 1.0
+                        windowFrameCount = 0
+                    }
+
+                    val threshold = maxOf(if (isInternal) 0.00030 else 0.008, noiseFloor * 2.8)
+
+                    if (!isSpeaking) {
+                        preSpeechBuffer.addLast(byteChunk)
+                        while (preSpeechBuffer.size > 5) { // احتفاظ بـ 250ms قبل بداية الكلمة
+                            preSpeechBuffer.removeFirst()
+                        }
+
+                        if (rms > threshold) {
                             isSpeaking = true
-                            speechStream.reset()
-                            speechDurationMs = 0
-                        }
-                        speechStream.write(byteChunk)
-                        speechDurationMs += 50
-                        silenceCount = 0
-
-                        // إرسال فائق السرعة كل 650 مللي ثانية مع الاحتفاظ بتداخل 150 مللي ثانية لعدم قطع الكلمات
-                        if (speechDurationMs >= 650) {
-                            val audioBytes = speechStream.toByteArray()
-                            processSpeechChunk(audioBytes, groqKey, lang)
-                            
-                            val overlapSize = minOf(4800, audioBytes.size)
-                            val overlap = audioBytes.copyOfRange(audioBytes.size - overlapSize, audioBytes.size)
-                            speechStream.reset()
-                            speechStream.write(overlap)
-                            speechDurationMs = 150
-                        }
-                    } else if (isSpeaking) {
-                        speechStream.write(byteChunk)
-                        silenceCount++
-                        speechDurationMs += 50
-
-                        if (silenceCount >= 3) { // صمت 150ms ينهي المقطع الصوتي فوراً
-                            if (speechDurationMs >= 250) {
-                                val audioBytes = speechStream.toByteArray()
-                                processSpeechChunk(audioBytes, groqKey, lang)
+                            utteranceId++
+                            utteranceStream.reset()
+                            for (pre in preSpeechBuffer) {
+                                utteranceStream.write(pre)
                             }
-                            isSpeaking = false
-                            speechStream.reset()
-                            speechDurationMs = 0
-                            silenceCount = 0
+                            utteranceStream.write(byteChunk)
+                            utteranceMs = (preSpeechBuffer.size + 1) * 50
+                            activeVoiceFrames = 1
+                            silenceFrames = 0
+                            lastInterimMs = 0
+                        } else {
+                            noiseFloor = (0.92 * noiseFloor + 0.08 * rms).coerceIn(minFloor, maxFloor)
+                        }
+                    } else {
+                        utteranceStream.write(byteChunk)
+                        utteranceMs += 50
+
+                        if (rms > threshold * 0.65) {
+                            silenceFrames = 0
+                            activeVoiceFrames++
+                        } else {
+                            silenceFrames++
+                        }
+
+                        // إرسال تحديث حي متنامي كل ~900ms (يحافظ على سياق الجملة من أولها فلا تنقطع الكلمات!)
+                        if (utteranceMs - lastInterimMs >= 900 &&
+                            utteranceMs < 3200 &&
+                            silenceFrames < 4 &&
+                            activeVoiceFrames >= 4
+                        ) {
+                            enqueueAudioJob(utteranceStream.toByteArray(), isFinal = false, utteranceId = utteranceId)
+                            lastInterimMs = utteranceMs
+                        }
+
+                        // إنهاء واعتماد الجملة عند صمت 300ms أو استراحة نفس بعد 2.8s أو الحد الأقصى 3.8s
+                        val endBySilence = silenceFrames >= 6
+                        val endBySoftPause = utteranceMs >= 2800 && silenceFrames >= 2
+                        val endByMaxLen = utteranceMs >= 3800
+
+                        if (endBySilence || endBySoftPause || endByMaxLen) {
+                            val fullBytes = utteranceStream.toByteArray()
+                            if (activeVoiceFrames >= 3 && utteranceMs >= 350) {
+                                enqueueAudioJob(fullBytes, isFinal = true, utteranceId = utteranceId)
+                            }
+
+                            if (!endBySilence && fullBytes.size > 8000) {
+                                // إذا استمر الحديث دون توقف، نحتفظ بآخر 250ms كجسر انتقال للجملة التالية
+                                val overlapSize = minOf(8000, fullBytes.size)
+                                val overlap = fullBytes.copyOfRange(fullBytes.size - overlapSize, fullBytes.size)
+                                utteranceId++
+                                utteranceStream.reset()
+                                utteranceStream.write(overlap)
+                                utteranceMs = 250
+                                activeVoiceFrames = 2
+                                silenceFrames = 0
+                                lastInterimMs = 0
+                            } else {
+                                isSpeaking = false
+                                utteranceStream.reset()
+                                preSpeechBuffer.clear()
+                                utteranceMs = 0
+                                activeVoiceFrames = 0
+                                silenceFrames = 0
+                                lastInterimMs = 0
+                            }
                         }
                     }
-                }
-            }
-        }
-    }
-
-    private fun processSpeechChunk(pcmData: ByteArray, apiKey: String, lang: String = "auto") {
-        if (pcmData.size < 2800) return
-
-        serviceScope.launch {
-            val sourceText = GroqTranscriber.transcribe(pcmData, apiKey, lang)
-
-            if (sourceText.length >= 2) {
-                val low = sourceText.lowercase().trim('.', ' ', '!', '?')
-                // فلترة الكلمات الشائعة التي تظهر في الصمت (الهلوسة الصوتية بالإنجليزية والإسبانية)
-                val hallucinations = setOf(
-                    "thank you", "thanks for watching", "bye", "you",
-                    "gracias", "gracias por ver", "suscríbete", "adios", "hola"
-                )
-                if (low in hallucinations && pcmData.size < 16000) return@launch
-
-                val arText = ArabicTranslator.translate(sourceText)
-
-                mainHandler.post {
-                    // النص الأصفر يجب أن يكون دائماً ترجمة عربية فقط
-                    if (arText.isNotEmpty() && ArabicTranslator.containsArabic(arText)) {
-                        tvArabic?.text = arText
-                    }
-
-                    // النص الأصلي (إنجليزي أو إسباني) يظهر فقط في السطر الأبيض إذا تم تفعيل الوضع المزدوج
-                    if (AppConfig.isBilingual(this@FloatingSubtitleService) && sourceText.isNotEmpty()) {
-                        tvEnglish?.text = sourceText
-                        tvEnglish?.visibility = View.VISIBLE
-                    } else {
-                        tvEnglish?.visibility = View.GONE
-                    }
-
-                    // إعادة ضبط مؤقت التقليص التلقائي عند انتهاء الكلام
-                    mainHandler.removeCallbacks(autoShrinkRunnable)
-                    mainHandler.postDelayed(autoShrinkRunnable, 5500)
                 }
             }
         }
@@ -410,6 +544,8 @@ class FloatingSubtitleService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         audioRecordJob?.cancel()
+        processingJob?.cancel()
+        queueSignal.close()
         mainHandler.removeCallbacksAndMessages(null)
 
         try {

@@ -11,8 +11,8 @@ object ArabicTranslator {
     // شبكة اتصالات سريعة مع Keep-Alive لتسريع الترجمة لأقصى حد (<40ms)
     private val client = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
-        .connectTimeout(2000, TimeUnit.MILLISECONDS)
-        .readTimeout(2000, TimeUnit.MILLISECONDS)
+        .connectTimeout(3500, TimeUnit.MILLISECONDS)
+        .readTimeout(3500, TimeUnit.MILLISECONDS)
         .build()
 
     private val cache = object : LinkedHashMap<String, String>(100, 0.75f, true) {

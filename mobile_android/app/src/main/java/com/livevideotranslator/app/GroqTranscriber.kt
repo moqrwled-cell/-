@@ -8,14 +8,64 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 object GroqTranscriber {
     // استخدام ConnectionPool لإبقاء الاتصال مفتوحاً (HTTP/2 Keep-Alive) وتوفير 300ms من وقت الـ TLS Handshake
     private val client = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(3, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .writeTimeout(6, TimeUnit.SECONDS)
         .build()
+
+    // قائمة الهلوسات الشائعة التي يولدها Whisper أثناء الصمت أو الموسيقى
+    private val HALLUCINATIONS = setOf(
+        "thank you", "thank you very much", "thanks for watching", "thank you for watching",
+        "thanks", "bye", "bye-bye", "goodbye", "you", "yeah", "okay", "ok",
+        "gracias", "muchas gracias", "gracias por ver", "suscríbete", "suscribete",
+        "subtitles by", "amara.org", "adios", "hola", "mbc 뉴스",
+        "please subscribe", "subscribe", "silence"
+    )
+
+    /**
+     * تضخيم رقمي ذكي (Auto-Gain Control) للصوت المنخفض جداً مع رفض الصمت التام
+     */
+    private fun normalizePcm(pcmData: ByteArray): ByteArray? {
+        val sampleCount = pcmData.size / 2
+        if (sampleCount < 1600) return null // أقل من 100ms
+
+        var maxAmp = 0
+        var sumSq = 0.0
+        val samples = ShortArray(sampleCount)
+        for (i in 0 until sampleCount) {
+            val low = pcmData[i * 2].toInt() and 0xff
+            val high = pcmData[i * 2 + 1].toInt()
+            val s = ((high shl 8) or low).toShort()
+            samples[i] = s
+            val absVal = abs(s.toInt())
+            if (absVal > maxAmp) maxAmp = absVal
+            sumSq += s.toDouble() * s.toDouble()
+        }
+
+        val rms = sqrt(sumSq / sampleCount) / 32768.0
+        // تجاهل الصمت التام أو الضجيج الميت حتى لا تتوهم Whisper كلمات مثل "شكراً لك"
+        if (maxAmp < 25 || rms < 0.00012) return null
+
+        // إذا كان صوت الهاتف/الفيديو واطئاً جداً، نضخمه رقمياً بوضوح دون تشويه
+        if (maxAmp < 18000) {
+            val gain = minOf(18000.0 / maxAmp, 35.0)
+            val out = ByteArray(pcmData.size)
+            for (i in 0 until sampleCount) {
+                val boosted = (samples[i] * gain).toInt().coerceIn(-32767, 32767)
+                out[i * 2] = (boosted and 0xff).toByte()
+                out[i * 2 + 1] = ((boosted shr 8) and 0xff).toByte()
+            }
+            return out
+        }
+        return pcmData
+    }
 
     fun createWavFile(pcmData: ByteArray, sampleRate: Int = 16000, channels: Int = 1): ByteArray {
         val totalAudioLen = pcmData.size
@@ -74,11 +124,41 @@ object GroqTranscriber {
         return output
     }
 
-    fun transcribe(pcmAudio: ByteArray, apiKey: String, lang: String = "auto"): String {
+    /**
+     * تدفئة الاتصال بسيرفر Groq عند تشغيل التطبيق لتسريع أول جملة فوراً
+     */
+    fun warmUp(apiKey: String) {
+        if (apiKey.isEmpty()) return
+        try {
+            val wavBytes = createWavFile(ByteArray(3200), 16000, 1)
+            val audioBody = wavBytes.toRequestBody("audio/wav".toMediaTypeOrNull())
+            val requestBody = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", "warmup.wav", audioBody)
+                .addFormDataPart("model", "whisper-large-v3-turbo")
+                .addFormDataPart("response_format", "json")
+                .build()
+            val request = Request.Builder()
+                .url("https://api.groq.com/openai/v1/audio/transcriptions")
+                .header("Authorization", "Bearer $apiKey")
+                .post(requestBody)
+                .build()
+            client.newCall(request).execute().close()
+        } catch (_: Exception) {}
+    }
+
+    fun transcribe(
+        pcmAudio: ByteArray,
+        apiKey: String,
+        lang: String = "auto",
+        prompt: String = ""
+    ): String {
         if (pcmAudio.isEmpty() || apiKey.isEmpty()) return ""
 
+        val cleanPcm = normalizePcm(pcmAudio) ?: return ""
+
         try {
-            val wavBytes = createWavFile(pcmAudio, 16000, 1)
+            val wavBytes = createWavFile(cleanPcm, 16000, 1)
             val audioBody = wavBytes.toRequestBody("audio/wav".toMediaTypeOrNull())
 
             val builder = MultipartBody.Builder()
@@ -86,11 +166,16 @@ object GroqTranscriber {
                 .addFormDataPart("file", "audio.wav", audioBody)
                 .addFormDataPart("model", "whisper-large-v3-turbo")
                 .addFormDataPart("temperature", "0.0")
-                .addFormDataPart("response_format", "json")
+                .addFormDataPart("response_format", "verbose_json")
 
             // إذا تم اختيار لغة محددة (إنجليزي أو إسباني) نمررها، وإلا يكتشفها النموذج تلقائياً
             if (lang.isNotEmpty() && lang != "auto") {
                 builder.addFormDataPart("language", lang)
+            }
+
+            // تمرير الجملة السابقة كسياق يحافظ على استمرارية المعنى ودقة الكلمات
+            if (prompt.isNotEmpty()) {
+                builder.addFormDataPart("prompt", prompt)
             }
 
             val requestBody = builder.build()
@@ -102,11 +187,69 @@ object GroqTranscriber {
                 .build()
 
             client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: return ""
-                    val json = JSONObject(body)
-                    return json.optString("text", "").trim()
+                if (!response.isSuccessful) return ""
+                val body = response.body?.string() ?: return ""
+                val json = JSONObject(body)
+                val duration = json.optDouble("duration", 0.0)
+                val detectedLang = json.optString("language", "").lowercase()
+                val segments = json.optJSONArray("segments")
+
+                // إذا لم ترجع مقاطع، نفحص النص المباشر مع حماية الهلوسات
+                if (segments == null || segments.length() == 0) {
+                    val raw = json.optString("text", "").trim()
+                    val low = raw.lowercase().trim('.', ' ', '!', '?', ',', '،', '؛')
+                    if (low in HALLUCINATIONS || low.length <= 1) return ""
+                    return raw
                 }
+
+                val sb = StringBuilder()
+                for (i in 0 until segments.length()) {
+                    val seg = segments.optJSONObject(i) ?: continue
+                    val segText = seg.optString("text", "").trim()
+                    if (segText.isEmpty()) continue
+
+                    val noSpeech = seg.optDouble("no_speech_prob", 0.0)
+                    val avgLogProb = seg.optDouble("avg_logprob", 0.0)
+                    val compressionRatio = seg.optDouble("compression_ratio", 1.0)
+                    val endTs = seg.optDouble("end", 0.0)
+
+                    // تجاهل المقاطع الصامتة أو المشكوك في دقتها إحصائياً
+                    if (noSpeech > 0.6 || avgLogProb < -0.95 || compressionRatio > 2.4) {
+                        continue
+                    }
+
+                    val low = segText.lowercase().trim('.', ' ', '!', '?', ',', '،', '؛')
+                    if (low.isEmpty() || (low.length <= 1 && low != "i" && low != "a")) {
+                        continue
+                    }
+
+                    // القضاء التام على هلوسة "Thank you." / "شكراً لك" التي تظهر في الفراغات
+                    val isWeirdTimestamp = (duration > 0.0 && endTs > duration * 2.2)
+                    if (low in HALLUCINATIONS && (isWeirdTimestamp || duration < 1.3 || avgLogProb < -0.25)) {
+                        continue
+                    }
+                    if (isWeirdTimestamp && avgLogProb < -0.25) {
+                        continue
+                    }
+
+                    // في الوضع التلقائي، رفض الهلوسات بلغات بعيدة تماماً وضعيفة الاحتمال
+                    if (lang == "auto" && detectedLang.isNotEmpty() &&
+                        detectedLang !in setOf("english", "spanish", "en", "es") &&
+                        avgLogProb < -0.45
+                    ) {
+                        continue
+                    }
+
+                    if (sb.isNotEmpty()) sb.append(' ')
+                    sb.append(segText)
+                }
+
+                val finalText = sb.toString().trim()
+                // منع تكرار نص الـ prompt نفسه إذا كان الصوت ضعيفاً
+                if (prompt.isNotEmpty() && finalText.equals(prompt.trim(), ignoreCase = true)) {
+                    return ""
+                }
+                return finalText
             }
         } catch (e: Exception) {
             e.printStackTrace()
