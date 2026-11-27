@@ -357,7 +357,6 @@ class FloatingSubtitleService : Service() {
     private fun startProcessingWorker() {
         processingJob?.cancel()
         processingJob = serviceScope.launch {
-            var lastCommittedPrompt = ""
             var lastDisplayedSource = ""
 
             for (signal in queueSignal) {
@@ -369,16 +368,16 @@ class FloatingSubtitleService : Service() {
                     val groqKey = AppConfig.getGroqKey(this@FloatingSubtitleService)
                     val lang = AppConfig.getSourceLang(this@FloatingSubtitleService)
 
-                    val sourceText = GroqTranscriber.transcribe(
+                    val result = GroqTranscriber.transcribe(
                         pcmAudio = job.pcmData,
                         apiKey = groqKey,
-                        lang = lang,
-                        prompt = lastCommittedPrompt
+                        lang = lang
                     )
+                    val sourceText = result.text
 
                     if (sourceText.length >= 2) {
                         if (!sourceText.equals(lastDisplayedSource, ignoreCase = true)) {
-                            val arText = ArabicTranslator.translate(sourceText)
+                            val arText = ArabicTranslator.translate(sourceText, result.langCode)
                             if (arText.isNotEmpty() && ArabicTranslator.containsArabic(arText)) {
                                 lastDisplayedSource = sourceText
                                 mainHandler.post {
@@ -397,14 +396,6 @@ class FloatingSubtitleService : Service() {
                                     mainHandler.postDelayed(autoShrinkRunnable, 6000)
                                 }
                             }
-                        }
-
-                        if (job.isFinal) {
-                            lastCommittedPrompt = if (lastCommittedPrompt.isEmpty()) {
-                                sourceText
-                            } else {
-                                "$lastCommittedPrompt $sourceText"
-                            }.takeLast(160).trim()
                         }
                     }
                 }
@@ -427,10 +418,10 @@ class FloatingSubtitleService : Service() {
             var lastInterimMs = 0
             var utteranceId = 0L
 
-            // عتبة ضوضاء تكيفية تلتقط الصوت حتى لو كان منخفضاً جداً وتتجاهل الهمهمة الثابتة
-            val minFloor = if (isInternal) 0.00010 else 0.0025
-            val maxFloor = if (isInternal) 0.015 else 0.04
-            var noiseFloor = if (isInternal) 0.00015 else 0.004
+            // عتبة ضوضاء تكيفية تلتقط الصوت حتى لو كان منخفضاً وتمنع تضخيم التشويش المسبب للهلوسات
+            val minFloor = if (isInternal) 0.00022 else 0.0030
+            val maxFloor = if (isInternal) 0.018 else 0.04
+            var noiseFloor = if (isInternal) 0.00025 else 0.005
             var minRmsInWindow = 1.0
             var windowFrameCount = 0
 
@@ -459,7 +450,7 @@ class FloatingSubtitleService : Service() {
                         windowFrameCount = 0
                     }
 
-                    val threshold = maxOf(if (isInternal) 0.00030 else 0.008, noiseFloor * 2.8)
+                    val threshold = maxOf(if (isInternal) 0.00060 else 0.009, noiseFloor * 3.0)
 
                     if (!isSpeaking) {
                         preSpeechBuffer.addLast(byteChunk)

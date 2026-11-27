@@ -11,6 +11,11 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.sqrt
 
+data class TranscriptionResult(
+    val text: String,
+    val langCode: String = "auto"
+)
+
 object GroqTranscriber {
     // استخدام ConnectionPool لإبقاء الاتصال مفتوحاً (HTTP/2 Keep-Alive) وتوفير 300ms من وقت الـ TLS Handshake
     private val client = OkHttpClient.Builder()
@@ -20,17 +25,78 @@ object GroqTranscriber {
         .writeTimeout(6, TimeUnit.SECONDS)
         .build()
 
-    // قائمة الهلوسات الشائعة التي يولدها Whisper أثناء الصمت أو الموسيقى
+    // قائمة الهلوسات الشائعة بالإنجليزية والإسبانية (مثل: شكراً لك / أوه خوانا / من من)
     private val HALLUCINATIONS = setOf(
         "thank you", "thank you very much", "thanks for watching", "thank you for watching",
-        "thanks", "bye", "bye-bye", "goodbye", "you", "yeah", "okay", "ok",
-        "gracias", "muchas gracias", "gracias por ver", "suscríbete", "suscribete",
-        "subtitles by", "amara.org", "adios", "hola", "mbc 뉴스",
-        "please subscribe", "subscribe", "silence"
+        "thanks", "bye", "bye-bye", "goodbye", "you", "yeah", "okay", "ok", "oh", "ah", "eh", "mm", "mmm",
+        "gracias", "muchas gracias", "gracias por ver", "gracias por ver el video", "gracias por acompañarnos",
+        "suscríbete", "suscribete", "por favor suscríbete", "dale like", "hasta la próxima", "nos vemos",
+        "subtitles by", "subtítulos realizados por", "subtítulos por", "traducido por", "amara.org",
+        "adios", "adiós", "hola", "mbc 뉴스", "please subscribe", "subscribe", "silence", "música", "musica",
+        "oh juana", "oh juan", "juana", "juan", "de de", "de", "y", "o", "en", "el", "la", "un"
     )
 
+    private val ISOLATED_NOISE_WORDS = setOf(
+        "de", "y", "o", "en", "el", "la", "los", "las", "un", "una", "a", "que", "se",
+        "oh", "ah", "eh", "mm", "hmm", "juana", "juan", "you", "bye"
+    )
+
+    private fun normalizeTextForCheck(raw: String): String {
+        return raw.replace(Regex("[¡!¿?.,،؛:\\-\"'♪🎶\\[\\]\\(\\)]"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .lowercase()
+    }
+
+    private fun isHallucinationOrLoop(
+        segText: String,
+        avgLogProb: Double,
+        duration: Double,
+        endTs: Double
+    ): Boolean {
+        val clean = normalizeTextForCheck(segText)
+        if (clean.isEmpty() || (clean.length <= 1 && clean != "i" && clean != "a")) return true
+
+        val words = clean.split(" ").filter { it.isNotEmpty() }
+        if (words.isEmpty()) return true
+
+        // 1. كشف التكرار العشوائي في الإسبانية مثل: "de de" (من من) أو "sí sí sí" أو "la la la"
+        if (words.size >= 2 && words.distinct().size == 1 && words[0].length <= 4) {
+            return true
+        }
+        for (i in 0 until words.size - 2) {
+            if (words[i] == words[i + 1] && words[i + 1] == words[i + 2]) {
+                return true
+            }
+        }
+
+        // 2. رفض الكلمات الفردية المجردة عديمة المعنى الناتجة عن الضجيج
+        if (words.size == 1 && clean in ISOLATED_NOISE_WORDS) {
+            return true
+        }
+
+        // 3. رفض عبارات الهلوسة المعروفة في الإسبانية والإنجليزية
+        if (clean in setOf("oh juana", "oh juan", "de de")) {
+            return true
+        }
+        if (clean.contains("amara.org") || clean.contains("subtítulos") || clean.contains("subtitulos") ||
+            clean.contains("subtitles by") || clean.contains("gracias por ver") || clean.contains("thanks for watching")
+        ) {
+            return true
+        }
+        if (clean in HALLUCINATIONS && ((duration > 0.0 && endTs > duration * 2.0) || duration < 1.5 || avgLogProb < -0.25)) {
+            return true
+        }
+
+        // 4. فحص ثقة النموذج الإحصائية (منع تخمينات الموسيقى والصمت)
+        if (avgLogProb < -0.72) return true
+        if (words.size <= 3 && avgLogProb < -0.55) return true
+
+        return false
+    }
+
     /**
-     * تضخيم رقمي ذكي (Auto-Gain Control) للصوت المنخفض جداً مع رفض الصمت التام
+     * تضخيم رقمي ذكي (Auto-Gain Control) للصوت المنخفض جداً مع رفض الضجيج الخافت والهمس الميت
      */
     private fun normalizePcm(pcmData: ByteArray): ByteArray? {
         val sampleCount = pcmData.size / 2
@@ -50,12 +116,12 @@ object GroqTranscriber {
         }
 
         val rms = sqrt(sumSq / sampleCount) / 32768.0
-        // تجاهل الصمت التام أو الضجيج الميت حتى لا تتوهم Whisper كلمات مثل "شكراً لك"
-        if (maxAmp < 25 || rms < 0.00012) return null
+        // تجاهل الصمت والضجيج الرقمي المنخفض جداً حتى لا يُضخّم ويسبب هلوسات Whisper
+        if (maxAmp < 80 || rms < 0.00030) return null
 
-        // إذا كان صوت الهاتف/الفيديو واطئاً جداً، نضخمه رقمياً بوضوح دون تشويه
-        if (maxAmp < 18000) {
-            val gain = minOf(18000.0 / maxAmp, 35.0)
+        // إذا كان صوت الهاتف/الفيديو واطئاً، نضخمه بحد أقصى 15x ليكون واضحاً دون تضخيم التشويش
+        if (maxAmp < 16000) {
+            val gain = minOf(16000.0 / maxAmp, 15.0)
             val out = ByteArray(pcmData.size)
             for (i in 0 until sampleCount) {
                 val boosted = (samples[i] * gain).toInt().coerceIn(-32767, 32767)
@@ -150,12 +216,11 @@ object GroqTranscriber {
     fun transcribe(
         pcmAudio: ByteArray,
         apiKey: String,
-        lang: String = "auto",
-        prompt: String = ""
-    ): String {
-        if (pcmAudio.isEmpty() || apiKey.isEmpty()) return ""
+        lang: String = "auto"
+    ): TranscriptionResult {
+        if (pcmAudio.isEmpty() || apiKey.isEmpty()) return TranscriptionResult("")
 
-        val cleanPcm = normalizePcm(pcmAudio) ?: return ""
+        val cleanPcm = normalizePcm(pcmAudio) ?: return TranscriptionResult("")
 
         try {
             val wavBytes = createWavFile(cleanPcm, 16000, 1)
@@ -173,11 +238,6 @@ object GroqTranscriber {
                 builder.addFormDataPart("language", lang)
             }
 
-            // تمرير الجملة السابقة كسياق يحافظ على استمرارية المعنى ودقة الكلمات
-            if (prompt.isNotEmpty()) {
-                builder.addFormDataPart("prompt", prompt)
-            }
-
             val requestBody = builder.build()
 
             val request = Request.Builder()
@@ -187,19 +247,27 @@ object GroqTranscriber {
                 .build()
 
             client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return ""
-                val body = response.body?.string() ?: return ""
+                if (!response.isSuccessful) return TranscriptionResult("")
+                val body = response.body?.string() ?: return TranscriptionResult("")
                 val json = JSONObject(body)
                 val duration = json.optDouble("duration", 0.0)
                 val detectedLang = json.optString("language", "").lowercase()
+                val outLangCode = when {
+                    lang == "en" || lang == "es" -> lang
+                    detectedLang.contains("spanish") || detectedLang == "es" -> "es"
+                    detectedLang.contains("english") || detectedLang == "en" -> "en"
+                    else -> "auto"
+                }
+
                 val segments = json.optJSONArray("segments")
 
                 // إذا لم ترجع مقاطع، نفحص النص المباشر مع حماية الهلوسات
                 if (segments == null || segments.length() == 0) {
                     val raw = json.optString("text", "").trim()
-                    val low = raw.lowercase().trim('.', ' ', '!', '?', ',', '،', '؛')
-                    if (low in HALLUCINATIONS || low.length <= 1) return ""
-                    return raw
+                    if (isHallucinationOrLoop(raw, -0.3, duration, duration)) {
+                        return TranscriptionResult("")
+                    }
+                    return TranscriptionResult(raw, outLangCode)
                 }
 
                 val sb = StringBuilder()
@@ -213,30 +281,25 @@ object GroqTranscriber {
                     val compressionRatio = seg.optDouble("compression_ratio", 1.0)
                     val endTs = seg.optDouble("end", 0.0)
 
-                    // تجاهل المقاطع الصامتة أو المشكوك في دقتها إحصائياً
-                    if (noSpeech > 0.6 || avgLogProb < -0.95 || compressionRatio > 2.4) {
+                    // تجاهل المقاطع الصامتة أو المتكررة إحصائياً
+                    if (noSpeech > 0.55 || compressionRatio > 2.2) {
                         continue
                     }
 
-                    val low = segText.lowercase().trim('.', ' ', '!', '?', ',', '،', '؛')
-                    if (low.isEmpty() || (low.length <= 1 && low != "i" && low != "a")) {
-                        continue
-                    }
-
-                    // القضاء التام على هلوسة "Thank you." / "شكراً لك" التي تظهر في الفراغات
-                    val isWeirdTimestamp = (duration > 0.0 && endTs > duration * 2.2)
-                    if (low in HALLUCINATIONS && (isWeirdTimestamp || duration < 1.3 || avgLogProb < -0.25)) {
-                        continue
-                    }
-                    if (isWeirdTimestamp && avgLogProb < -0.25) {
-                        continue
-                    }
-
-                    // في الوضع التلقائي، رفض الهلوسات بلغات بعيدة تماماً وضعيفة الاحتمال
+                    // في الوضع التلقائي، رفض التخمينات بلغات بعيدة وضعيفة الاحتمال (مثل الويلزية أو الكورية)
                     if (lang == "auto" && detectedLang.isNotEmpty() &&
                         detectedLang !in setOf("english", "spanish", "en", "es") &&
                         avgLogProb < -0.45
                     ) {
+                        continue
+                    }
+
+                    // فحص الهلوسات والتكرارات الإسبانية والإنجليزية ("Oh, Juana", "De, de", "Thank you")
+                    if (isHallucinationOrLoop(segText, avgLogProb, duration, endTs)) {
+                        continue
+                    }
+
+                    if (duration > 0.0 && endTs > duration * 2.2 && avgLogProb < -0.25) {
                         continue
                     }
 
@@ -245,16 +308,15 @@ object GroqTranscriber {
                 }
 
                 val finalText = sb.toString().trim()
-                // منع تكرار نص الـ prompt نفسه إذا كان الصوت ضعيفاً
-                if (prompt.isNotEmpty() && finalText.equals(prompt.trim(), ignoreCase = true)) {
-                    return ""
+                if (isHallucinationOrLoop(finalText, -0.2, duration, duration)) {
+                    return TranscriptionResult("")
                 }
-                return finalText
+                return TranscriptionResult(finalText, outLangCode)
             }
         } catch (e: Exception) {
             e.printStackTrace()
         }
 
-        return ""
+        return TranscriptionResult("")
     }
 }
