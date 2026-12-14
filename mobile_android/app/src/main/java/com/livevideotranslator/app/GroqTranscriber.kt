@@ -213,6 +213,9 @@ object GroqTranscriber {
         } catch (_: Exception) {}
     }
 
+    @Volatile
+    private var turboCooldownUntil = 0L
+
     fun transcribe(
         pcmAudio: ByteArray,
         apiKey: String,
@@ -221,7 +224,29 @@ object GroqTranscriber {
         if (pcmAudio.isEmpty() || apiKey.isEmpty()) return TranscriptionResult("")
 
         val cleanPcm = normalizePcm(pcmAudio) ?: return TranscriptionResult("")
+        val now = System.currentTimeMillis()
 
+        if (now >= turboCooldownUntil) {
+            val (res, code) = executeGroqRequest(cleanPcm, apiKey, lang, "whisper-large-v3-turbo")
+            if (code == 200) return res
+            if (code == 429) {
+                turboCooldownUntil = now + 900_000L // انتهى رصيد Turbo اليومي، التحويل لـ whisper-large-v3
+            } else if (code != 0) {
+                return TranscriptionResult("")
+            }
+        }
+
+        // محاولة احتياطية عبر whisper-large-v3 (حصة يومية منفصلة)
+        val (fallbackRes, _) = executeGroqRequest(cleanPcm, apiKey, lang, "whisper-large-v3")
+        return fallbackRes
+    }
+
+    private fun executeGroqRequest(
+        cleanPcm: ByteArray,
+        apiKey: String,
+        lang: String,
+        modelId: String
+    ): Pair<TranscriptionResult, Int> {
         try {
             val wavBytes = createWavFile(cleanPcm, 16000, 1)
             val audioBody = wavBytes.toRequestBody("audio/wav".toMediaTypeOrNull())
@@ -229,7 +254,7 @@ object GroqTranscriber {
             val builder = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("file", "audio.wav", audioBody)
-                .addFormDataPart("model", "whisper-large-v3-turbo")
+                .addFormDataPart("model", modelId)
                 .addFormDataPart("temperature", "0.0")
                 .addFormDataPart("response_format", "verbose_json")
 
@@ -247,8 +272,9 @@ object GroqTranscriber {
                 .build()
 
             client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return TranscriptionResult("")
-                val body = response.body?.string() ?: return TranscriptionResult("")
+                val code = response.code
+                if (!response.isSuccessful) return Pair(TranscriptionResult(""), code)
+                val body = response.body?.string() ?: return Pair(TranscriptionResult(""), code)
                 val json = JSONObject(body)
                 val duration = json.optDouble("duration", 0.0)
                 val detectedLang = json.optString("language", "").lowercase()
@@ -265,9 +291,9 @@ object GroqTranscriber {
                 if (segments == null || segments.length() == 0) {
                     val raw = json.optString("text", "").trim()
                     if (isHallucinationOrLoop(raw, -0.3, duration, duration)) {
-                        return TranscriptionResult("")
+                        return Pair(TranscriptionResult(""), 200)
                     }
-                    return TranscriptionResult(raw, outLangCode)
+                    return Pair(TranscriptionResult(raw, outLangCode), 200)
                 }
 
                 val sb = StringBuilder()
@@ -309,14 +335,14 @@ object GroqTranscriber {
 
                 val finalText = sb.toString().trim()
                 if (isHallucinationOrLoop(finalText, -0.2, duration, duration)) {
-                    return TranscriptionResult("")
+                    return Pair(TranscriptionResult(""), 200)
                 }
-                return TranscriptionResult(finalText, outLangCode)
+                return Pair(TranscriptionResult(finalText, outLangCode), 200)
             }
         } catch (e: Exception) {
             e.printStackTrace()
         }
 
-        return TranscriptionResult("")
+        return Pair(TranscriptionResult(""), 0)
     }
 }
