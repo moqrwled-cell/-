@@ -9,10 +9,10 @@ DEFAULT_CONFIG = {
     "source_lang": "auto",         # "auto" (إنجليزي + إسباني تلقائياً), "en", "es"
     "model_name": "tiny.en",       # "tiny.en" (فائق السرعة) أو "base.en"
     "cpu_threads": os.cpu_count() or 4,
-    "vad_threshold": 0.008,        # حساسية التقاط الصوت (معدلة لالتقاط الصوت حتى لو منخفض جداً)
-    "min_speech_duration": 0.20,   # حد أدنى فائق السرعة 200ms
-    "silence_duration": 0.18,      # مهلة صمت سريعة 180ms لإنهاء الجملة فوراً
-    "max_speech_duration": 0.85,   # تجزئة فائقة السرعة كل 850 مللي ثانية لتكون الترجمة فورية ومتزامنة تماماً
+    "vad_threshold": 0.005,        # حساسية التقاط الصوت (معدلة لالتقاط الصوت حتى لو منخفض جداً)
+    "min_speech_duration": 0.22,   # حد أدنى فائق السرعة 220ms
+    "silence_duration": 0.16,      # مهلة صمت سريعة 160ms لإنهاء الجملة فوراً
+    "max_speech_duration": 1.0,    # تجزئة فائقة السرعة كل 1.0 ثانية لتكون الترجمة فورية ومتزامنة تماماً
     "display_mode": "bilingual",   # "ar_only" أو "bilingual"
     "font_size": 22,
     "text_color": "#FFEB3B",

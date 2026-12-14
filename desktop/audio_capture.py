@@ -1,5 +1,6 @@
 import time
 import math
+from collections import deque
 import numpy as np
 import pyaudiowpatch as pyaudio
 from scipy.signal import resample_poly
@@ -76,14 +77,19 @@ class AudioCaptureThread(QThread):
             )
 
             is_speaking = False
+            pre_buffer = deque(maxlen=5)  # 200ms قبل بداية الكلمة لعدم قص أول حرف
             speech_chunks = []
             silence_duration = 0.0
             total_speech_time = 0.0
 
-            vad_threshold = float(self.config.get("vad_threshold", 0.008))
-            min_speech_duration = float(self.config.get("min_speech_duration", 0.20))
-            silence_timeout = float(self.config.get("silence_duration", 0.18))
-            max_speech_duration = float(self.config.get("max_speech_duration", 0.85))
+            base_vad = float(self.config.get("vad_threshold", 0.005))
+            min_speech_duration = float(self.config.get("min_speech_duration", 0.22))
+            silence_timeout = float(self.config.get("silence_duration", 0.16))
+            max_speech_duration = float(self.config.get("max_speech_duration", 1.0))
+
+            noise_floor = base_vad * 0.4
+            min_rms_win = 1.0
+            win_frames = 0
 
             while self.running:
                 try:
@@ -108,43 +114,59 @@ class AudioCaptureThread(QThread):
 
                 chunk_16k = resample_audio(chunk_float, sample_rate, 16000)
 
-                # آلية VAD السريعة
-                if rms >= vad_threshold:
-                    if not is_speaking:
+                # تحديث خط الأساس للضوضاء تلقائياً لتجاوز الموسيقى الخلفية الثابتة
+                if rms < min_rms_win:
+                    min_rms_win = rms
+                win_frames += 1
+                if win_frames >= 38:  # ~1.5 ثانية
+                    noise_floor = max(0.0005, min(0.03, 0.7 * noise_floor + 0.3 * min_rms_win))
+                    min_rms_win = 1.0
+                    win_frames = 0
+
+                vad_threshold = max(base_vad, noise_floor * 2.5)
+
+                # آلية VAD السريعة مع Pre-roll والانقسام الذكي بين الكلمات
+                if not is_speaking:
+                    pre_buffer.append(chunk_16k)
+                    if rms >= vad_threshold:
                         is_speaking = True
-                        speech_chunks = []
-                        total_speech_time = 0.0
+                        speech_chunks = list(pre_buffer)
+                        speech_chunks.append(chunk_16k)
+                        total_speech_time = len(speech_chunks) * chunk_ms
                         silence_duration = 0.0
-
+                    else:
+                        noise_floor = max(0.0005, min(0.03, 0.92 * noise_floor + 0.08 * rms))
+                else:
                     speech_chunks.append(chunk_16k)
                     total_speech_time += chunk_ms
-                    silence_duration = 0.0
 
-                    # قطع وإرسال فوري كل 1.6 ثانية لضمان عدم تأخر الترجمة عن الفيديو
-                    if total_speech_time >= max_speech_duration:
-                        if len(speech_chunks) > 0:
-                            full_segment = np.concatenate(speech_chunks)
-                            self.audio_segment_ready.emit(full_segment)
-                        # الاحتفاظ بآخر 100ms للربط الصوتي الطبيعي
-                        speech_chunks = speech_chunks[-3:] if len(speech_chunks) > 3 else []
-                        total_speech_time = 0.1
+                    if rms >= vad_threshold * 0.75:
                         silence_duration = 0.0
+                    else:
+                        silence_duration += chunk_ms
 
-                elif is_speaking:
-                    speech_chunks.append(chunk_16k)
-                    silence_duration += chunk_ms
-                    total_speech_time += chunk_ms
+                    # تقسيم ذكي سريع: عند صمت 160ms، أو وقفة قصيرة بعد 0.75s، أو الحد الأقصى 1.0s
+                    end_silence = silence_duration >= silence_timeout
+                    soft_dip = (total_speech_time >= 0.75 and rms < vad_threshold * 1.1)
+                    hard_cap = total_speech_time >= max_speech_duration
 
-                    if silence_duration >= silence_timeout:
+                    if end_silence or soft_dip or hard_cap:
                         speech_len = total_speech_time - silence_duration
-                        if speech_len >= min_speech_duration and len(speech_chunks) > 0:
+                        if (speech_len >= min_speech_duration or hard_cap) and len(speech_chunks) > 0:
                             full_segment = np.concatenate(speech_chunks)
                             self.audio_segment_ready.emit(full_segment)
 
-                        is_speaking = False
-                        speech_chunks = []
-                        total_speech_time = 0.0
-                        silence_duration = 0.0
+                        if end_silence:
+                            is_speaking = False
+                            speech_chunks = []
+                            pre_buffer.clear()
+                            total_speech_time = 0.0
+                            silence_duration = 0.0
+                        else:
+                            # إبقاء تداخل 160ms عند استمرار الكلام لعدم بتر الكلمات
+                            speech_chunks = speech_chunks[-4:] if len(speech_chunks) > 4 else []
+                            total_speech_time = len(speech_chunks) * chunk_ms
+                            silence_duration = 0.0
 
         except Exception as e:
             self.status_changed.emit(f"خطأ في مسار الصوت: {e}")

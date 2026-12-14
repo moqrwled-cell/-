@@ -1,13 +1,22 @@
 import os
 import io
+import json
 import time
 import queue
 import re
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import numpy as np
 from scipy.io import wavfile
 from faster_whisper import WhisperModel
 from PyQt6.QtCore import QThread, pyqtSignal
+
+try:
+    import speech_recognition as sr_lib
+    from speech_recognition.recognizers import google as sr_google
+    HAS_GOOGLE_SPEECH = True
+except Exception:
+    HAS_GOOGLE_SPEECH = False
 
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 
@@ -26,6 +35,11 @@ HTTP_HEADERS = {
 GROQ_SESSION = requests.Session()
 groq_adapter = requests.adapters.HTTPAdapter(pool_connections=5, pool_maxsize=10, max_retries=1)
 GROQ_SESSION.mount("https://", groq_adapter)
+
+# جلسة اتصال دائمة لمحرك Google Web Speech السريع (مجاني وبلا حد يومي ~550ms)
+GOOGLE_SPEECH_SESSION = requests.Session()
+gs_adapter = requests.adapters.HTTPAdapter(pool_connections=5, pool_maxsize=10, max_retries=1)
+GOOGLE_SPEECH_SESSION.mount("https://", gs_adapter)
 
 HALLUCINATIONS = {
     "thank you", "thank you very much", "thanks for watching", "thank you for watching",
@@ -243,6 +257,85 @@ def transcribe_with_groq_detailed(
     except Exception:
         return "", "auto", "network_error"
 
+def _call_google_speech_single(pcm_bytes: bytes, lang_tag: str):
+    """استعلام فردي فائق السرعة عبر Google Speech v2 Keep-Alive"""
+    try:
+        ad = sr_lib.AudioData(pcm_bytes, 16000, 2)
+        req = sr_google.create_request_builder(
+            endpoint=sr_google.ENDPOINT,
+            key=None,
+            language=lang_tag,
+            filter_level=0
+        ).build(ad)
+        url = req.full_url.replace("http://", "https://")
+        headers = dict(req.header_items())
+        r = GOOGLE_SPEECH_SESSION.post(url, data=req.data, headers=headers, timeout=4)
+        if r.status_code != 200:
+            return "", 0.0, False
+
+        best_txt, best_conf = "", 0.0
+        for line in r.text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                results = obj.get("result", [])
+                if results:
+                    alts = results[0].get("alternative", [])
+                    if alts:
+                        txt = str(alts[0].get("transcript", "")).strip()
+                        conf = float(alts[0].get("confidence", 0.72))
+                        if txt:
+                            best_txt = txt
+                            best_conf = conf
+            except Exception:
+                pass
+        return best_txt, best_conf, True
+    except Exception:
+        return "", 0.0, False
+
+def transcribe_with_google_speech(audio_float32: np.ndarray, lang: str = "auto"):
+    """تفريغ صوتي فائق السرعة ومجاني بلا حدود يومية (~550ms) عبر Google Speech v2"""
+    if not HAS_GOOGLE_SPEECH:
+        return "", "auto", False
+
+    rms = float(np.sqrt(np.mean(audio_float32 ** 2)))
+    peak = float(np.max(np.abs(audio_float32)))
+    if peak < 0.0025 or rms < 0.0003:
+        return "", "auto", True
+
+    # تضخيم خفيف للصوت المنخفض لتسمعه الخدمة بوضوح
+    if peak < 0.5:
+        gain = min(0.6 / peak, 12.0)
+        audio_scaled = np.clip(audio_float32 * gain, -1.0, 1.0)
+    else:
+        audio_scaled = np.clip(audio_float32, -1.0, 1.0)
+
+    pcm_bytes = (audio_scaled * 32767).astype(np.int16).tobytes()
+
+    if lang == "en":
+        txt, _, ok = _call_google_speech_single(pcm_bytes, "en-US")
+        return txt, "en", ok
+    elif lang == "es":
+        txt, _, ok = _call_google_speech_single(pcm_bytes, "es-ES")
+        return txt, "es", ok
+    else:
+        # في الوضع التلقائي، نفحص الإنجليزية والإسبانية بالتوازي في نفس اللحظة (~550ms)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_en = pool.submit(_call_google_speech_single, pcm_bytes, "en-US")
+            f_es = pool.submit(_call_google_speech_single, pcm_bytes, "es-ES")
+            txt_en, conf_en, ok_en = f_en.result()
+            txt_es, conf_es, ok_es = f_es.result()
+
+        if not ok_en and not ok_es:
+            return "", "auto", False
+        if txt_es and (not txt_en or conf_es > conf_en):
+            return txt_es, "es", True
+        if txt_en:
+            return txt_en, "en", True
+        return "", "auto", True
+
 def transcribe_with_groq(audio_float32: np.ndarray, api_key: str, lang: str = "auto") -> str:
     txt, _, status = transcribe_with_groq_detailed(audio_float32, api_key, lang, "whisper-large-v3-turbo")
     if status == "rate_limited":
@@ -257,9 +350,20 @@ class TranscriberThread(QThread):
         super().__init__()
         self.config = config
         self.running = False
-        self.audio_queue = queue.Queue(maxsize=8)
+        self.paused = False
+        # طابور بحجم 1 فقط لمنع تراكم أي تأخير خلف الفيديو المباشر
+        self.audio_queue = queue.Queue(maxsize=1)
         self.model = None
         self.loaded_model_name = None
+
+    def set_paused(self, paused: bool):
+        self.paused = paused
+        if paused:
+            try:
+                while not self.audio_queue.empty():
+                    self.audio_queue.get_nowait()
+            except Exception:
+                pass
 
     def _ensure_local_model(self, source_lang: str, configured_model: str, cpu_threads: int) -> bool:
         target_model = configured_model or "tiny.en"
@@ -298,7 +402,15 @@ class TranscriberThread(QThread):
 
     def stop(self):
         self.running = False
-        self.audio_queue.put(None)
+        try:
+            while not self.audio_queue.empty():
+                self.audio_queue.get_nowait()
+        except Exception:
+            pass
+        try:
+            self.audio_queue.put_nowait(None)
+        except Exception:
+            pass
         self.wait(1500)
 
     def run(self):
@@ -307,89 +419,96 @@ class TranscriberThread(QThread):
         model_name = self.config.get("model_name", "tiny.en")
         cpu_threads = int(self.config.get("cpu_threads", os.cpu_count() or 4))
 
-        # تتبع حالة حصص نماذج Groq للتحويل الفوري دون توقف
         turbo_cooldown_until = 0.0
         v3_cooldown_until = 0.0
+        google_speech_cooldown_until = 0.0
 
-        if groq_key:
-            self.status_changed.emit("يعمل بمحرك Groq Turbo السحابي ⚡ (جاري فحص الاتصال...)")
-            try:
-                buf = io.BytesIO()
-                wavfile.write(buf, 16000, np.zeros(1600, dtype=np.int16))
-                buf.seek(0)
-                r_warm = GROQ_SESSION.post(
-                    "https://api.groq.com/openai/v1/audio/transcriptions",
+        # تدفئة قنوات الاتصال الدائمة دون استهلاك حصة التفريغ الصوتي
+        self.status_changed.emit("جاري تدفئة قنوات الاتصال السريعة ⚡...")
+        try:
+            translate_to_arabic("warmup")
+            if HAS_GOOGLE_SPEECH:
+                GOOGLE_SPEECH_SESSION.head("https://www.google.com", timeout=2)
+            if groq_key:
+                GROQ_SESSION.get(
+                    "https://api.groq.com/openai/v1/models",
                     headers={"Authorization": f"Bearer {groq_key}"},
-                    files={"file": ("warmup.wav", buf.read(), "audio/wav")},
-                    data={"model": "whisper-large-v3-turbo", "response_format": "json"},
-                    timeout=4
+                    timeout=3
                 )
-                translate_to_arabic("warmup")
-                if r_warm.status_code == 429:
-                    turbo_cooldown_until = time.time() + 900
-                    self.status_changed.emit("وصل Groq Turbo للحد اليومي — تم التحويل لـ Groq v3 / المحلي تلقائياً ⚡")
-                elif r_warm.status_code in (401, 403):
-                    turbo_cooldown_until = time.time() + 3600
-                    v3_cooldown_until = time.time() + 3600
-                    self._ensure_local_model(self.config.get("source_lang", "auto"), model_name, cpu_threads)
-                else:
-                    self.status_changed.emit("جاهز بمحرك Groq Turbo السحابي ⚡ (استماع مباشر)")
-            except Exception:
-                self.status_changed.emit("تعذر الاتصال بالسحابة — جاري التحويل للمحرك المحلي...")
+                self.status_changed.emit("جاهز بمحرك السرعة الفائقة (Groq + Google Speech ⚡)")
+            elif HAS_GOOGLE_SPEECH:
+                self.status_changed.emit("جاهز بمحرك Google السريع وبلا حد يومي ⚡")
+            else:
                 self._ensure_local_model(self.config.get("source_lang", "auto"), model_name, cpu_threads)
-        else:
-            if not self._ensure_local_model(self.config.get("source_lang", "auto"), model_name, cpu_threads):
-                return
+        except Exception:
+            if HAS_GOOGLE_SPEECH:
+                self.status_changed.emit("جاهز بالوضع السريع ⚡")
+            else:
+                self._ensure_local_model(self.config.get("source_lang", "auto"), model_name, cpu_threads)
 
         while self.running:
             try:
-                audio_data = self.audio_queue.get(timeout=0.3)
+                audio_data = self.audio_queue.get(timeout=0.25)
             except queue.Empty:
                 continue
 
             if audio_data is None or not self.running:
                 break
 
-            if len(audio_data) < 2400:
+            if self.paused or len(audio_data) < 2400:
                 continue
 
             t0 = time.time()
             source_text = ""
             detected_sl = "auto"
             source_lang = self.config.get("source_lang", "auto")
-            used_cloud = False
+            engine_tag = ""
+            handled = False
 
+            now = time.time()
             if groq_key:
-                now = time.time()
-                # المستوى 1: Groq whisper-large-v3-turbo
+                # المستوى 1: Groq whisper-large-v3-turbo (~250ms)
                 if now >= turbo_cooldown_until:
                     source_text, detected_sl, status = transcribe_with_groq_detailed(
                         audio_data, groq_key, source_lang, "whisper-large-v3-turbo"
                     )
-                    if status == "ok" or status == "silent":
-                        used_cloud = True
+                    if status in ("ok", "silent"):
+                        handled = True
+                        engine_tag = "Groq Turbo"
                     elif status == "rate_limited":
                         turbo_cooldown_until = now + 900
-                        self.status_changed.emit("⚠️ انتهى رصيد Turbo اليومي — جاري التحويل التلقائي لـ Groq v3...")
+                        self.status_changed.emit("⚠️ انتهى رصيد Turbo — تحويل تلقائي لـ Groq v3...")
                     elif status == "auth_error":
                         turbo_cooldown_until = now + 3600
                         v3_cooldown_until = now + 3600
 
-                # المستوى 2: Groq whisper-large-v3 (حصة يومية منفصلة)
-                if not used_cloud and now >= v3_cooldown_until:
+                # المستوى 2: Groq whisper-large-v3 (~300ms Keep-Alive)
+                if not handled and now >= v3_cooldown_until:
                     source_text, detected_sl, status = transcribe_with_groq_detailed(
                         audio_data, groq_key, source_lang, "whisper-large-v3"
                     )
-                    if status == "ok" or status == "silent":
-                        used_cloud = True
+                    if status in ("ok", "silent"):
+                        handled = True
+                        engine_tag = "Groq v3"
                     elif status == "rate_limited":
                         v3_cooldown_until = now + 900
-                        self.status_changed.emit("⚠️ انتهى رصيد Groq اليومي — التحويل للمحرك المحلي المجاني ⚡")
+                        self.status_changed.emit("⚡ انتهى رصيد Groq — التبديل لمحرك Google السريع (مجاني بلا حدود)")
                     elif status == "auth_error":
                         v3_cooldown_until = now + 3600
 
-            # المستوى 3: المحرك المحلي المجاني faster-whisper (لا ينفد أبداً)
-            if not used_cloud:
+            # المستوى 3: محرك Google Speech v2 السريع (~550ms، مجاني بلا حد يومي وبدون ثقل المعالج!)
+            if not handled and HAS_GOOGLE_SPEECH and now >= google_speech_cooldown_until:
+                gs_txt, gs_lang, gs_ok = transcribe_with_google_speech(audio_data, source_lang)
+                if gs_ok:
+                    source_text = gs_txt
+                    detected_sl = gs_lang
+                    handled = True
+                    engine_tag = "Google سريع"
+                else:
+                    google_speech_cooldown_until = now + 60
+
+            # المستوى 4 (أوفلاين بالكامل): المحرك المحلي faster-whisper
+            if not handled:
                 if self._ensure_local_model(source_lang, model_name, cpu_threads):
                     try:
                         whisper_lang = None if source_lang == "auto" else source_lang
@@ -404,6 +523,7 @@ class TranscriberThread(QThread):
                             vad_filter=False
                         )
                         source_text = " ".join([s.text for s in segments]).strip()
+                        engine_tag = "محلي"
                         if source_lang in ("en", "es"):
                             detected_sl = source_lang
                         elif getattr(info, "language", "") in ("en", "es"):
@@ -416,13 +536,10 @@ class TranscriberThread(QThread):
                 if is_hallucination_or_loop(source_text, -0.2, dur_s, dur_s):
                     continue
 
-                # ترجمة أكيدة إلى العربية مع تمرير لغة المصدر المكتشفة بدقة
                 ar_text = translate_to_arabic(source_text, detected_sl)
                 elapsed = time.time() - t0
 
-                # إذا توفرت ترجمة عربية صالحة، يتم إرسالها إلى الشريط
                 if ar_text and contains_arabic(ar_text):
-                    engine_tag = "Groq" if used_cloud else "محلي"
                     self.status_changed.emit(f"⚡ [{engine_tag}] تمت الترجمة في {elapsed:.2f} ثانية")
                     self.subtitle_ready.emit(source_text, ar_text)
 

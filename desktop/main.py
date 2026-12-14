@@ -44,10 +44,11 @@ class LiveTranslatorApp:
         self.livecaptions_thread.status_changed.connect(self.control_panel.update_status)
         self.livecaptions_thread.start()
 
-        # 2. تشغيل محرك التفريغ الصوتي (Whisper المحلي أو Groq السحابي)
+        # 2. تشغيل محرك التفريغ الصوتي (Groq / Google Speech السريع / المحلي)
         self.transcriber_thread = TranscriberThread(self.config)
         self.transcriber_thread.subtitle_ready.connect(self.on_subtitle_received)
         self.transcriber_thread.status_changed.connect(self.control_panel.update_status)
+        self.livecaptions_thread.captions_active.connect(self.transcriber_thread.set_paused)
         self.transcriber_thread.start()
 
         # 3. تشغيل ملتقط صوت النظام السريع

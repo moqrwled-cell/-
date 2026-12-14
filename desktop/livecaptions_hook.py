@@ -22,6 +22,7 @@ def clean_caption_text(text: str) -> str:
 class WindowsLiveCaptionsWatcher(QThread):
     subtitle_ready = pyqtSignal(str, str)   # يرسل (النص الإنجليزي, الترجمة العربية)
     status_changed = pyqtSignal(str)
+    captions_active = pyqtSignal(bool)
 
     def __init__(self):
         super().__init__()
@@ -44,6 +45,7 @@ class WindowsLiveCaptionsWatcher(QThread):
                 time.sleep(1.0)
                 continue
 
+            self.captions_active.emit(True)
             self.status_changed.emit("متصل بـ Live Captions (تأخير صفر - Zero Delay) ⚡")
 
             scroll_viewer = captions_window.Control(searchDepth=6, AutomationId="CaptionsScrollViewer")
@@ -77,8 +79,9 @@ class WindowsLiveCaptionsWatcher(QThread):
                 except Exception:
                     pass
 
-                time.sleep(0.15)  # 150ms لتجميع الكلمات في جمل مفهومة وتجنب التكرار
+                time.sleep(0.08)  # استجابة فائقة 80ms عند استخدام Live Captions
 
+            self.captions_active.emit(False)
             time.sleep(0.5)
 
         self.status_changed.emit("تم إيقاف مراقبة Windows Live Captions")
